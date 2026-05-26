@@ -9,6 +9,7 @@ namespace DotNetNuke.Services.Installer
     using System.Globalization;
     using System.IO;
     using System.Linq;
+    using System.Text.RegularExpressions;
     using System.Xml;
     using System.Xml.Linq;
 
@@ -110,6 +111,60 @@ namespace DotNetNuke.Services.Installer
         /// <summary>Gets a value indicating whether the last update performed by this instance resulted in any changes.</summary>
         /// <value><see langword="true"/> if there were changes, <see langword="false"/> if no changes were made to the target document.</value>
         public bool ConfigUpdateChangedNodes { get; private set; }
+
+        /// <summary>Regex pattern to validate XPath expressions - whitelist of safe XPath syntax.</summary>
+        private static readonly Regex ValidXPathPattern = new Regex(
+            @"^[\w\-./:\[\]@='\"]*$",
+            RegexOptions.Compiled);
+
+        /// <summary>Sanitizes XML content for safe logging by removing sensitive data.</summary>
+        /// <param name="xmlContent">The XML content to sanitize.</param>
+        /// <returns>Sanitized XML content safe for logging.</returns>
+        private static string SanitizeXmlForLogging(string xmlContent)
+        {
+            if (string.IsNullOrEmpty(xmlContent))
+            {
+                return xmlContent;
+            }
+
+            // Redact common sensitive attributes
+            var sanitized = Regex.Replace(
+                xmlContent,
+                @"(connectionString|password|token|apiKey|secret|pwd|key)\s*=\s*[\"']([^\"]*)[\"]?",
+                "$1=\"***REDACTED***\"",
+                RegexOptions.IgnoreCase);
+
+            // Truncate if too long to prevent log flooding
+            if (sanitized.Length > 500)
+            {
+                sanitized = sanitized.Substring(0, 500) + "... [truncated]";
+            }
+
+            return sanitized;
+        }
+
+        /// <summary>Validates XPath expression to prevent injection attacks.</summary>
+        /// <param name="xpath">The XPath expression to validate.</param>
+        /// <returns>True if XPath is valid and safe, false otherwise.</returns>
+        private static bool ValidateXPath(string xpath)
+        {
+            if (string.IsNullOrEmpty(xpath))
+            {
+                return false;
+            }
+
+            // Reject paths with suspicious patterns
+            if (xpath.Contains("..")
+                || xpath.Contains("*")
+                || xpath.Contains("|"))
+            {
+                DnnInstallLogger.InstallLogInfo($"[SECURITY] Suspicious XPath pattern rejected: {xpath}");
+                return false;
+            }
+
+            // Validate against whitelist pattern
+            return ValidXPathPattern.IsMatch(xpath);
+        }
 
         /// <summary>
         /// The UpdateConfig method processes the source file and updates the Target
@@ -281,7 +336,10 @@ namespace DotNetNuke.Services.Installer
                 if (parentNode != null)
                 {
                     parentNode.RemoveChild(node);
-                    DnnInstallLogger.InstallLogInfo(Localization.GetString("LogStart", Localization.GlobalResourceFile) + "RemoveNode:" + node.InnerXml.ToString());
+                    
+                    // SECURITY FIX #3: Sanitize logs to prevent information disclosure
+                    var sanitizedContent = SanitizeXmlForLogging(node.InnerXml.ToString());
+                    DnnInstallLogger.InstallLogInfo(Localization.GetString("LogStart", Localization.GlobalResourceFile) + "RemoveNode:" + sanitizedContent);
                     changedNode = true;
                 }
             }
@@ -326,7 +384,10 @@ namespace DotNetNuke.Services.Installer
                 if (child.NodeType == XmlNodeType.Element || child.NodeType == XmlNodeType.Comment)
                 {
                     rootNode.AppendChild(this.TargetConfig.ImportNode(child, true));
-                    DnnInstallLogger.InstallLogInfo(Localization.GetString("LogStart", Localization.GlobalResourceFile) + "AddNode:" + child.InnerXml.ToString());
+                    
+                    // SECURITY FIX #3: Sanitize logs to prevent information disclosure
+                    var sanitizedContent = SanitizeXmlForLogging(child.InnerXml.ToString());
+                    DnnInstallLogger.InstallLogInfo(Localization.GetString("LogStart", Localization.GlobalResourceFile) + "AddNode:" + sanitizedContent);
                     changedNode = true;
                 }
             }
@@ -342,7 +403,10 @@ namespace DotNetNuke.Services.Installer
                 if (child.NodeType == XmlNodeType.Element || child.NodeType == XmlNodeType.Comment)
                 {
                     rootNode.PrependChild(this.TargetConfig.ImportNode(child, true));
-                    DnnInstallLogger.InstallLogInfo(Localization.GetString("LogStart", Localization.GlobalResourceFile) + "PrependNode:" + child.InnerXml.ToString());
+                    
+                    // SECURITY FIX #3: Sanitize logs to prevent information disclosure
+                    var sanitizedContent = SanitizeXmlForLogging(child.InnerXml.ToString());
+                    DnnInstallLogger.InstallLogInfo(Localization.GetString("LogStart", Localization.GlobalResourceFile) + "PrependNode:" + sanitizedContent);
                     changedNode = true;
                 }
             }
@@ -360,7 +424,9 @@ namespace DotNetNuke.Services.Installer
             {
                 if (child.NodeType == XmlNodeType.Element || child.NodeType == XmlNodeType.Comment)
                 {
-                    DnnInstallLogger.InstallLogInfo(Localization.GetString("LogStart", Localization.GlobalResourceFile) + "InsertNode:" + child.InnerXml.ToString());
+                    // SECURITY FIX #3: Sanitize logs to prevent information disclosure
+                    var sanitizedContent = SanitizeXmlForLogging(child.InnerXml.ToString());
+                    DnnInstallLogger.InstallLogInfo(Localization.GetString("LogStart", Localization.GlobalResourceFile) + "InsertNode:" + sanitizedContent);
                     switch (mode)
                     {
                         case NodeInsertType.Before:
@@ -500,6 +566,15 @@ namespace DotNetNuke.Services.Installer
             if (mergeNode.Attributes[pathAttributeName] != null)
             {
                 string rootNodePath = mergeNode.Attributes[pathAttributeName].Value;
+
+                // SECURITY FIX #1: Validate XPath to prevent injection attacks
+                if (!ValidateXPath(rootNodePath))
+                {
+                    DnnInstallLogger.InstallLogError(
+                        $"[SECURITY] Invalid XPath detected in merge file - potential injection attempt. Path: {rootNodePath}");
+                    return null;
+                }
+
                 if (mergeNode.Attributes["nameSpace"] == null)
                 {
                     matchingNode = FindNode(rootNode, rootNodePath);
@@ -626,8 +701,19 @@ namespace DotNetNuke.Services.Installer
                             break;
                         case "save":
                             var newChild = this.TargetConfig.ImportNode(child, true);
-                            var targetXElement = XElement.Load(targetNode.CreateNavigator().ReadSubtree());
-                            var newXElement = XElement.Load(newChild.CreateNavigator().ReadSubtree());
+                            
+                            // SECURITY FIX #2: Prevent XXE by using XmlReaderSettings
+                            var xmlReaderSettings = new XmlReaderSettings
+                            {
+                                XmlResolver = null,
+                                DtdProcessing = DtdProcessing.Prohibit,
+                                ProhibitDtd = true,
+                            };
+                            
+                            var targetXElement = XElement.Load(
+                                XmlReader.Create(targetNode.CreateNavigator().ReadSubtree(), xmlReaderSettings));
+                            var newXElement = XElement.Load(
+                                XmlReader.Create(newChild.CreateNavigator().ReadSubtree(), xmlReaderSettings));
 
                             if (XElement.DeepEquals(targetXElement, newXElement))
                             {
